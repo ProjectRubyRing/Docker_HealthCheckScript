@@ -1,0 +1,21 @@
+# ============================================================================
+# Dockerfile.front  ── フロントコンテナ(派生イメージ)
+#
+# ベースイメージをそのまま FROM し、/opt/ops-script/bin/healthcheck.sh を
+# 継承する。スクリプトの削除・上書き・実行権限剥奪は一切行わない。
+#
+# <BASE_IMAGE_REF> : 前段でビルド/push したベースイメージの参照を置換
+#   例) 123456789012.dkr.ecr.ap-northeast-1.amazonaws.com/ops-base:1.0.0
+# ============================================================================
+FROM <BASE_IMAGE_REF>
+
+# ---- ここにフロント固有のアプリ資材配置を記述 ----
+# COPY app/ /var/www/front/
+# ...
+
+# 検証: 継承したスクリプトが同一パスで実行可能であることを確認(任意)
+RUN test -x /opt/ops-script/bin/healthcheck.sh
+
+# Dockerfile の HEALTHCHECK には依存しない(ECS タスク定義側 healthCheck を使用)。
+# 参考として残す場合でも ECS 側設定が優先される。
+# HEALTHCHECK NONE

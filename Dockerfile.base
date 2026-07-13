@@ -1,0 +1,35 @@
+# ============================================================================
+# Dockerfile.base  ── ベースコンテナイメージ
+#
+# ベースOS         : Red Hat UBI 9 minimal (registry.access.redhat.com/ubi9/ubi-minimal)
+# パッケージ管理   : microdnf
+#
+# 選定理由: JBoss EAP は RHEL/UBI 系で稼働することが多く、フロント/バック
+#           双方の共通ベースを UBI に揃えると運用が一貫する。
+#
+# 他ディストリの相当命令(参考。主実装は下記 UBI 版):
+#   Alpine 系      : RUN apk add --no-cache curl coreutils
+#   Debian/Ubuntu  : RUN apt-get update && apt-get install -y --no-install-recommends curl coreutils \
+#                     && rm -rf /var/lib/apt/lists/*
+#   RHEL/UBI 系    : 下記(microdnf install → clean all)
+#
+# 依存コマンド: sh, date, ls, wc(coreutils), curl
+#   - coreutils-single が date/ls/wc を提供
+#   - curl-minimal(UBI 標準)で curl を提供。確実性のため明示 install
+# ============================================================================
+FROM registry.access.redhat.com/ubi9/ubi-minimal:latest
+
+# 必要コマンドをインストールし、パッケージキャッシュを削除してイメージ肥大化を防ぐ
+RUN microdnf install -y curl-minimal coreutils-single \
+    && microdnf clean all \
+    && rm -rf /var/cache/dnf
+
+# スクリプト配置先ディレクトリを事前作成
+RUN mkdir -p /opt/ops-script/bin
+
+# ホスト側ビルドコンテキストのスクリプトを COPY(外部DL/EFS実行は禁止)
+COPY ops-script/bin/healthcheck.sh /opt/ops-script/bin/healthcheck.sh
+
+# 所有者 root:root、実行権限 0755 を付与
+RUN chown root:root /opt/ops-script/bin/healthcheck.sh \
+    && chmod 0755 /opt/ops-script/bin/healthcheck.sh

@@ -1,0 +1,17 @@
+# ============================================================================
+# Dockerfile.back  ── バックコンテナ(派生イメージ / JBoss EAP)
+#
+# ベースイメージをそのまま FROM し、/opt/ops-script/bin/healthcheck.sh を
+# 継承する。スクリプトの削除・上書き・実行権限剥奪は一切行わない。
+#
+# <BASE_IMAGE_REF> : 前段でビルド/push したベースイメージの参照を置換
+# ============================================================================
+FROM <BASE_IMAGE_REF>
+
+# ---- ここにバック固有(JBoss EAP)の資材配置を記述 ----
+# COPY jboss/ /opt/eap/
+# EXPOSE 18080
+# CMD ["/opt/eap/bin/standalone.sh", "-b", "0.0.0.0"]
+
+# 検証: 継承したスクリプトが同一パスで実行可能であることを確認(任意)
+RUN test -x /opt/ops-script/bin/healthcheck.sh

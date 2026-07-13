@@ -1,0 +1,115 @@
+{
+  "family": "intra-web-task",
+  "networkMode": "awsvpc",
+  "requiresCompatibilities": ["FARGATE"],
+  "cpu": "1024",
+  "memory": "2048",
+  "executionRoleArn": "<EXECUTION_ROLE_ARN>",
+  "taskRoleArn": "<TASK_ROLE_ARN>",
+  "volumes": [
+    {
+      "name": "log-efs",
+      "efsVolumeConfiguration": {
+        "fileSystemId": "<LOG_EFS_FILESYSTEM_ID>",
+        "transitEncryption": "ENABLED",
+        "authorizationConfig": {
+          "accessPointId": "<LOG_EFS_ACCESS_POINT_ID>",
+          "iam": "ENABLED"
+        }
+      }
+    },
+    {
+      "name": "report-efs",
+      "efsVolumeConfiguration": {
+        "fileSystemId": "<REPORT_EFS_FILESYSTEM_ID>",
+        "transitEncryption": "ENABLED",
+        "authorizationConfig": {
+          "accessPointId": "<REPORT_EFS_ACCESS_POINT_ID>",
+          "iam": "ENABLED"
+        }
+      }
+    }
+  ],
+  "containerDefinitions": [
+    {
+      "name": "front",
+      "image": "<FRONT_IMAGE_REF>",
+      "essential": true,
+      "portMappings": [
+        { "containerPort": 8080, "protocol": "tcp" }
+      ],
+      "environment": [
+        { "name": "SERVICE_NAME", "value": "intra-web" },
+        { "name": "COMPORMENT_NAME", "value": "front" },
+        { "name": "LOG_EFS_MOUNT_PATH", "value": "<LOG_EFS_CONTAINER_PATH>" },
+        { "name": "REPORT_EFS_MOUNT_PATH", "value": "<REPORT_EFS_CONTAINER_PATH>" }
+      ],
+      "mountPoints": [
+        { "sourceVolume": "log-efs", "containerPath": "<LOG_EFS_CONTAINER_PATH>", "readOnly": true },
+        { "sourceVolume": "report-efs", "containerPath": "<REPORT_EFS_CONTAINER_PATH>", "readOnly": true }
+      ],
+      "healthCheck": {
+        "command": ["CMD", "/opt/ops-script/bin/healthcheck.sh"],
+        "interval": 30,
+        "timeout": 10,
+        "retries": 3,
+        "startPeriod": 180
+      },
+      "dependsOn": [
+        { "containerName": "back", "condition": "START" }
+      ],
+      "logConfiguration": {
+        "logDriver": "awslogs",
+        "options": {
+          "awslogs-group": "<CLOUDWATCH_LOG_GROUP>",
+          "awslogs-region": "<AWS_REGION>",
+          "awslogs-stream-prefix": "front"
+        }
+      }
+    },
+    {
+      "name": "back",
+      "image": "<BACK_IMAGE_REF>",
+      "essential": true,
+      "portMappings": [
+        { "containerPort": 18080, "protocol": "tcp" }
+      ],
+      "environment": [
+        { "name": "SERVICE_NAME", "value": "intra-web" },
+        { "name": "COMPORMENT_NAME", "value": "<BACK_COMPONENT_NAME>" },
+        { "name": "LOG_EFS_MOUNT_PATH", "value": "<LOG_EFS_CONTAINER_PATH>" }
+      ],
+      "mountPoints": [
+        { "sourceVolume": "log-efs", "containerPath": "<LOG_EFS_CONTAINER_PATH>", "readOnly": true }
+      ],
+      "healthCheck": {
+        "command": ["CMD", "/opt/ops-script/bin/healthcheck.sh"],
+        "interval": 30,
+        "timeout": 10,
+        "retries": 3,
+        "startPeriod": 240
+      },
+      "logConfiguration": {
+        "logDriver": "awslogs",
+        "options": {
+          "awslogs-group": "<CLOUDWATCH_LOG_GROUP>",
+          "awslogs-region": "<AWS_REGION>",
+          "awslogs-stream-prefix": "back"
+        }
+      }
+    },
+    {
+      "name": "sidecar",
+      "image": "<SIDECAR_IMAGE_REF>",
+      "essential": false,
+      "logConfiguration": {
+        "logDriver": "awslogs",
+        "options": {
+          "awslogs-group": "<CLOUDWATCH_LOG_GROUP>",
+          "awslogs-region": "<AWS_REGION>",
+          "awslogs-stream-prefix": "sidecar"
+        }
+      }
+    }
+  ]
+}
