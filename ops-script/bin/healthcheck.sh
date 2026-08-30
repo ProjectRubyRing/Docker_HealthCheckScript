@@ -16,11 +16,24 @@
 # ============================================================================
 
 # ---- 定数 ------------------------------------------------------------------
-SPECIAL_SERVICE="intra-web"     # 帳票EFSチェックを要する特殊サービス名(完全一致)
+SPECIAL_SERVICES="intraweb interapi sfapi"  # 帳票EFSチェックを要する特殊サービス名(ハイフン有無は無視して比較)
 FRONT_COMPONENT="front"         # フロントを表すコンポーネント名(完全一致)
 JBOSS_URL="http://localhost:18080/eap"
 CURL_CONNECT_TIMEOUT=3          # 接続確立タイムアウト(秒)
 CURL_MAX_TIME=5                 # リクエスト全体タイムアウト(秒)
+
+# ---- 特殊サービス判定 ------------------------------------------------------
+# SERVICE_NAME からハイフンを除去し、SPECIAL_SERVICES のいずれかと一致するか判定。
+# (intra-web/intraweb, inter-api/interapi, sf-api/sfapi をいずれも同一視する)
+is_special_service() {
+    _name=$(printf '%s' "${SERVICE_NAME:-}" | tr -d '-')
+    for _s in $SPECIAL_SERVICES; do
+        if [ "$_name" = "$_s" ]; then
+            return 0
+        fi
+    done
+    return 1
+}
 
 # ---- 集約結果 (0=OK, 1=NG) -------------------------------------------------
 OVERALL=0
@@ -130,12 +143,12 @@ check_required_env() {
         _rc=1
     fi
 
-    # intra-web かつ front の場合のみ REPORT_EFS_MOUNT_PATH を必須検証。
+    # 特殊サービス(ハイフン有無は無視)かつ front の場合のみ REPORT_EFS_MOUNT_PATH を必須検証。
     # (欠落によって帳票EFSチェックが誤ってスキップされ NG を見逃す事故を防ぐ)
-    if [ "${SERVICE_NAME:-}" = "$SPECIAL_SERVICE" ] && \
+    if is_special_service && \
        [ "${COMPORMENT_NAME:-}" = "$FRONT_COMPONENT" ]; then
         if [ -z "${REPORT_EFS_MOUNT_PATH:-}" ]; then
-            log ERROR required-env NG "REPORT_EFS_MOUNT_PATH is required for ${SPECIAL_SERVICE}/${FRONT_COMPONENT} but unset or empty"
+            log ERROR required-env NG "REPORT_EFS_MOUNT_PATH is required for ${SERVICE_NAME:-}/${FRONT_COMPONENT} but unset or empty"
             _rc=1
         fi
     fi
@@ -156,12 +169,12 @@ check_required_env || OVERALL=1
 # 2) ログ用EFS読み取り(適用対象の全コンテナで必ず実施)
 check_dir_read "${LOG_EFS_MOUNT_PATH:-}" log-efs || OVERALL=1
 
-# 3) 帳票用EFS読み取り(SERVICE_NAME=intra-web かつ COMPORMENT_NAME=front のみ)
-if [ "${SERVICE_NAME:-}" = "$SPECIAL_SERVICE" ] && \
+# 3) 帳票用EFS読み取り(SERVICE_NAME が特殊サービス かつ COMPORMENT_NAME=front のみ)
+if is_special_service && \
    [ "${COMPORMENT_NAME:-}" = "$FRONT_COMPONENT" ]; then
     check_dir_read "${REPORT_EFS_MOUNT_PATH:-}" report-efs || OVERALL=1
 else
-    log INFO report-efs SKIP "not ${SPECIAL_SERVICE}/${FRONT_COMPONENT}"
+    log INFO report-efs SKIP "not one of (${SPECIAL_SERVICES})/${FRONT_COMPONENT}"
 fi
 
 # 4) JBoss EAP HTTP 疎通(COMPORMENT_NAME=front のみ)
