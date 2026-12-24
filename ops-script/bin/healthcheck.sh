@@ -12,7 +12,25 @@
 #     途中終了させずに安全に扱うため、参照は必ず "${VAR:-}" 既定値展開で行う。
 #   - 一時ファイルを作らない。EFS へ書き込まない。本文/ディレクトリ内容は
 #     ログへ出さない。認証情報等は一切出力しない。
+#     (例外: 連続NG回数だけは /dev/shm(メモリ上)に置く。NG の間だけ存在する)
 #   - 正常: exit 0 / 異常: exit 1
+#
+# 異常時の JVM 終了:
+#   EFS または JBoss HTTP 疎通の NG が JVM_KILL_THRESHOLD 回続いたら、自コンテナの
+#   JBoss EAP の JVM を終了させる(SIGTERM → 残っていれば SIGKILL)。
+#   JVM が終わると standalone.sh(PID 1)も終わってコンテナが停止し、essential な
+#   コンテナの停止として ECS がタスク全体を止める。
+#   - front / back のどちらで動いても、落とすのは自コンテナの JVM だけ。
+#   - 必須環境変数の不足だけでは落とさない(設定ミスであり、落としても直らない)。
+#   - JVM の起動引数にはパスワードが含まれるため、コマンドラインは一切出力しない。
+#
+# 調整用の環境変数(任意。タスク定義の environment で指定):
+#   JVM_KILL_THRESHOLD      何回連続の NG で落とすか。既定 3 (ECS の retries と同じ)
+#                           1 = 最初の NG で落とす / 0 = 落とさない
+#   JVM_KILL_GRACE_SECONDS  JVM の起動からこの秒数は落とさず、回数にも数えない。
+#                           既定 240 (front/back の startPeriod の長いほう)
+#   JVM_KILL_DEADLINE       スクリプト開始からこの秒数で SIGTERM の待ちを打ち切り、
+#                           SIGKILL を送る。既定 8 (ECS の timeout=10 より短くする)
 # ============================================================================
 
 # ---- 定数 ------------------------------------------------------------------
@@ -21,6 +39,21 @@ FRONT_COMPONENT="front"         # フロントを表すコンポーネント名(
 JBOSS_URL="http://localhost:18080/eap"
 CURL_CONNECT_TIMEOUT=3          # 接続確立タイムアウト(秒)
 CURL_MAX_TIME=5                 # リクエスト全体タイムアウト(秒)
+EFS_READ_TIMEOUT=2              # EFS 1か所あたりの読み取りタイムアウト(秒)
+JBOSS_MAIN_CLASS="org.jboss.as.standalone"  # standalone.sh が java に渡す起動モジュール名
+STATE_FILE_NAME="healthcheck-jvm-ng"        # 連続NG回数の置き場所(/dev/shm、不可なら /tmp)
+
+# 環境変数の値が0以上の整数ならその値、そうでなければ既定値を返す
+uint_or_default() {
+    case "$1" in
+        ''|*[!0-9]*) printf '%s' "$2" ;;
+        *)           printf '%s' "$1" ;;
+    esac
+}
+KILL_THRESHOLD=$(uint_or_default "${JVM_KILL_THRESHOLD:-}" 3)
+KILL_GRACE=$(uint_or_default "${JVM_KILL_GRACE_SECONDS:-}" 240)
+KILL_DEADLINE=$(uint_or_default "${JVM_KILL_DEADLINE:-}" 8)
+STARTED_AT=$(date +%s)
 
 # ---- 特殊サービス判定 ------------------------------------------------------
 # SERVICE_NAME からハイフンを除去し、SPECIAL_SERVICES のいずれかと一致するか判定。
@@ -37,6 +70,11 @@ is_special_service() {
 
 # ---- 集約結果 (0=OK, 1=NG) -------------------------------------------------
 OVERALL=0
+KILL_REASON=""      # JVM を落とす対象になる NG のチェック名(カンマ区切り)
+
+add_kill_reason() {
+    KILL_REASON="${KILL_REASON:+${KILL_REASON},}$1"
+}
 
 # ---- ログ出力 --------------------------------------------------------------
 # 形式: [<UTC-ISO8601>] [<LEVEL>] service=<...> component=<...> check=<...> result=<OK|NG|SKIP> reason="<...>"
@@ -55,6 +93,8 @@ log() {
 # ---- ディレクトリ実読み取りチェック ----------------------------------------
 # 存在 → ディレクトリ判定 → 読み取り権限 → ls による実I/O読み取り
 # 空ディレクトリでも ls が成功すれば正常。内容はログへ出さない(>/dev/null)。
+# EFS に届かないと I/O は返らずに止まるため、存在判定も含めて別プロセスで実行し、
+# timeout で打ち切る(本体が止まると、後段の JVM 終了まで進めなくなる)。
 check_dir_read() {
     _path=$1
     _check=$2
@@ -63,25 +103,25 @@ check_dir_read() {
         log ERROR "$_check" NG "mount path variable is empty"
         return 1
     fi
-    if [ ! -e "$_path" ]; then
-        log ERROR "$_check" NG "path does not exist"
-        return 1
-    fi
-    if [ ! -d "$_path" ]; then
-        log ERROR "$_check" NG "path is not a directory"
-        return 1
-    fi
-    if [ ! -r "$_path" ]; then
-        log ERROR "$_check" NG "path is not readable (permission attribute)"
-        return 1
-    fi
-    # 実際のディレクトリエントリ読み取り。パーミッション属性だけでなく
-    # 実 I/O を検証する。出力は破棄しファイル名等はログに残さない。
-    if ls -a -- "$_path" >/dev/null 2>&1; then
-        log INFO "$_check" OK "directory read succeeded"
-        return 0
-    fi
-    log ERROR "$_check" NG "directory read failed (permission/IO/mount error)"
+    timeout -s KILL "$EFS_READ_TIMEOUT" sh -c '
+        [ -e "$1" ] || exit 11
+        [ -d "$1" ] || exit 12
+        [ -r "$1" ] || exit 13
+        # 実際のディレクトリエントリ読み取り。パーミッション属性だけでなく
+        # 実 I/O を検証する。出力は破棄しファイル名等はログに残さない。
+        ls -a -- "$1" >/dev/null 2>&1 || exit 14
+    ' sh "$_path" 2>/dev/null
+    _dir_rc=$?
+    case "$_dir_rc" in
+        0)  log INFO "$_check" OK "directory read succeeded"
+            return 0 ;;
+        11) log ERROR "$_check" NG "path does not exist" ;;
+        12) log ERROR "$_check" NG "path is not a directory" ;;
+        13) log ERROR "$_check" NG "path is not readable (permission attribute)" ;;
+        14) log ERROR "$_check" NG "directory read failed (permission/IO/mount error)" ;;
+        137) log ERROR "$_check" NG "directory read timed out after ${EFS_READ_TIMEOUT}s (mount not responding)" ;;
+        *)  log ERROR "$_check" NG "directory read could not be executed rc=${_dir_rc}" ;;
+    esac
     return 1
 }
 
@@ -159,6 +199,145 @@ check_required_env() {
     return "$_rc"
 }
 
+# ---- JBoss EAP の JVM 終了 ---------------------------------------------------
+# JVM 終了に関するログ。ヘルスチェックの出力は awslogs に流れないため、PID 1 の
+# 標準出力にも書き、落とした理由を CloudWatch Logs に残す(書けなくても続行)。
+# 標準エラー出力は使えない。standalone.sh が `wait ... 2>/dev/null` で JVM を待つ間、
+# PID 1 の fd 2 は /dev/null を指しているため。
+log_kill() {
+    log "$1" jvm-kill "$2" "$3"
+    _line=$(log "$1" jvm-kill "$2" "$3" 2>&1)
+    timeout -s KILL 1 sh -c 'printf "%s\n" "$1" >/proc/1/fd/1' sh "$_line" 2>/dev/null
+}
+
+# 指定 PID が自コンテナの JBoss EAP サーバーの JVM かを判定する。
+# 実行ファイル名が java で、引数の1つが起動モジュール名と完全一致するものだけを対象に
+# する(standalone.sh 自身や、jboss-cli.sh などほかの java は対象外)。
+# 終了済み(ゾンビ)は cmdline が空になるため対象外になる。
+is_jboss_jvm() {
+    _nl='
+'
+    _args=$({ tr '\0' '\n' <"/proc/$1/cmdline"; } 2>/dev/null)
+    _exe=${_args%%"$_nl"*}
+    [ "${_exe##*/}" = "java" ] || return 1
+    case "${_nl}${_args}${_nl}" in
+        *"${_nl}${JBOSS_MAIN_CLASS}${_nl}"*) ;;
+        *) return 1 ;;
+    esac
+    # pidMode=task ではほかのコンテナの JVM も見えるため、マウント名前空間が違えば除く
+    _own_ns=$(readlink /proc/self/ns/mnt 2>/dev/null)
+    _jvm_ns=$(readlink "/proc/$1/ns/mnt" 2>/dev/null)
+    if [ -n "$_own_ns" ] && [ -n "$_jvm_ns" ] && [ "$_own_ns" != "$_jvm_ns" ]; then
+        return 1
+    fi
+    return 0
+}
+
+# 自コンテナの JBoss EAP の JVM の PID を出力する(ps/pgrep が無いイメージでも動くよう /proc を直接読む)。
+find_jboss_jvm() {
+    for _proc in /proc/[0-9]*; do
+        if is_jboss_jvm "${_proc#/proc/}"; then
+            printf '%s' "${_proc#/proc/}"
+            return 0
+        fi
+    done
+    return 1
+}
+
+# プロセスの開始時刻(OS 起動からの経過 1/100 秒)。/proc/<pid>/stat の22番目の項目。
+# 2番目の項目(コマンド名)は空白や括弧を含み得るので、最後の ")" より後ろを数える。
+start_ticks() {
+    { read -r _stat <"/proc/$1/stat"; } 2>/dev/null || return 1
+    set -- ${_stat##*) }
+    [ "$#" -ge 20 ] || return 1
+    shift 19
+    printf '%s' "$1"
+}
+
+# 連続NG回数を1つ進めて NG_COUNT に入れる。JVM が入れ替わっていたら1から数え直す。
+count_ng() {
+    _jvm_id=$1
+    for _dir in /dev/shm /tmp; do
+        _file="${_dir}/${STATE_FILE_NAME}"
+        _saved_id=""
+        _saved_count=0
+        { read -r _saved_id _saved_count <"$_file"; } 2>/dev/null
+        NG_COUNT=1
+        if [ "$_saved_id" = "$_jvm_id" ]; then
+            NG_COUNT=$(( $(uint_or_default "$_saved_count" 0) + 1 ))
+        fi
+        if { printf '%s %s\n' "$_jvm_id" "$NG_COUNT" >"$_file"; } 2>/dev/null; then
+            return 0
+        fi
+    done
+    return 1
+}
+
+reset_ng_count() {
+    for _dir in /dev/shm /tmp; do
+        if [ -e "${_dir}/${STATE_FILE_NAME}" ]; then
+            rm -f -- "${_dir}/${STATE_FILE_NAME}" 2>/dev/null
+        fi
+    done
+}
+
+# JVM が消えるか、スクリプト開始から $1 秒たつまで待つ。消えたら 0 を返す。
+wait_jvm_exit() {
+    while :; do
+        _pid=$(find_jboss_jvm) || return 0
+        [ $(( $(date +%s) - STARTED_AT )) -lt "$1" ] || return 1
+        sleep 0.2
+    done
+}
+
+terminate_jboss_jvm() {
+    if [ "$KILL_THRESHOLD" -eq 0 ]; then
+        log INFO jvm-kill SKIP "disabled (JVM_KILL_THRESHOLD=0)"
+        return
+    fi
+
+    _pid=$(find_jboss_jvm)
+    if [ -z "$_pid" ]; then
+        log WARN jvm-kill SKIP "JBoss EAP JVM not found in this container"
+        return
+    fi
+    _ticks=$(start_ticks "$_pid")
+    { read -r _uptime _rest </proc/uptime; } 2>/dev/null
+    _age=$(( ${_uptime%%.*} - ${_ticks:-0} / 100 ))
+
+    # 起動中(または back の起動待ち)の JVM は落とさず、ECS の startPeriod/retries に任せる
+    if [ "$_age" -lt "$KILL_GRACE" ]; then
+        log INFO jvm-kill SKIP "pid=${_pid} started ${_age}s ago (grace ${KILL_GRACE}s)"
+        return
+    fi
+
+    # 一時的な失敗では落とさない
+    if [ "$KILL_THRESHOLD" -gt 1 ]; then
+        if ! count_ng "${_pid}:${_ticks}"; then
+            log_kill ERROR NG "cannot record failure count in /dev/shm or /tmp; JVM is left to ECS retries"
+            return
+        fi
+        if [ "$NG_COUNT" -lt "$KILL_THRESHOLD" ]; then
+            log INFO jvm-kill SKIP "pid=${_pid} consecutive failures ${NG_COUNT}/${KILL_THRESHOLD}"
+            return
+        fi
+    fi
+
+    log_kill ERROR NG "sending SIGTERM to JBoss EAP JVM pid=${_pid} cause=${KILL_REASON}"
+    kill -TERM "$_pid" 2>/dev/null
+    if ! wait_jvm_exit "$KILL_DEADLINE"; then
+        # バックエンドや EFS の応答待ちで正常停止が終わらない場合はここで強制終了する
+        log_kill ERROR NG "JVM still running; sending SIGKILL pid=${_pid}"
+        kill -KILL "$_pid" 2>/dev/null
+        if ! wait_jvm_exit $(( $(date +%s) - STARTED_AT + 1 )); then
+            log_kill ERROR NG "JVM pid=${_pid} could not be killed (no permission, or the JVM itself is PID 1)"
+            return
+        fi
+    fi
+    # 通常は JVM の終了と同時にコンテナが止まり、ここより先は実行されない
+    log_kill ERROR NG "JBoss EAP JVM terminated"
+}
+
 # ============================================================================
 # メイン処理
 # ============================================================================
@@ -167,25 +346,35 @@ check_required_env() {
 check_required_env || OVERALL=1
 
 # 2) ログ用EFS読み取り(適用対象の全コンテナで必ず実施)
-check_dir_read "${LOG_EFS_MOUNT_PATH:-}" log-efs || OVERALL=1
+if ! check_dir_read "${LOG_EFS_MOUNT_PATH:-}" log-efs; then
+    OVERALL=1
+    [ -n "${LOG_EFS_MOUNT_PATH:-}" ] && add_kill_reason log-efs
+fi
 
 # 3) 帳票用EFS読み取り(SERVICE_NAME が特殊サービス かつ COMPORMENT_NAME=front のみ)
 if is_special_service && \
    [ "${COMPORMENT_NAME:-}" = "$FRONT_COMPONENT" ]; then
-    check_dir_read "${REPORT_EFS_MOUNT_PATH:-}" report-efs || OVERALL=1
+    if ! check_dir_read "${REPORT_EFS_MOUNT_PATH:-}" report-efs; then
+        OVERALL=1
+        [ -n "${REPORT_EFS_MOUNT_PATH:-}" ] && add_kill_reason report-efs
+    fi
 else
     log INFO report-efs SKIP "not one of (${SPECIAL_SERVICES})/${FRONT_COMPONENT}"
 fi
 
 # 4) JBoss EAP HTTP 疎通(COMPORMENT_NAME=front のみ)
 if [ "${COMPORMENT_NAME:-}" = "$FRONT_COMPONENT" ]; then
-    check_jboss_http "$JBOSS_URL" || OVERALL=1
+    if ! check_jboss_http "$JBOSS_URL"; then
+        OVERALL=1
+        add_kill_reason jboss-http
+    fi
 else
     log INFO jboss-http SKIP "component is not ${FRONT_COMPONENT}"
 fi
 
 # ---- 総合結果 --------------------------------------------------------------
 if [ "$OVERALL" -eq 0 ]; then
+    reset_ng_count
     log INFO overall OK "all applicable checks passed"
     printf 'HEALTHCHECK OK\n'
     exit 0
@@ -193,4 +382,9 @@ fi
 
 log ERROR overall NG "one or more applicable checks failed"
 printf 'HEALTHCHECK NG\n'
+
+# ---- 異常時の JVM 終了(EFS / JBoss HTTP 疎通の NG のみ) -----------------------
+if [ -n "$KILL_REASON" ]; then
+    terminate_jboss_jvm
+fi
 exit 1

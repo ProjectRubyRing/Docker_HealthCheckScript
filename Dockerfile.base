@@ -13,8 +13,8 @@
 #                     && rm -rf /var/lib/apt/lists/*
 #   RHEL/UBI 系    : 下記(microdnf install → clean all)
 #
-# 依存コマンド: sh, date, ls, wc(coreutils), curl
-#   - coreutils-single が date/ls/wc を提供
+# 依存コマンド: sh, date, ls, wc, tr, timeout, readlink, sleep, rm(coreutils), curl
+#   - coreutils-single が date/ls/wc/tr/timeout/readlink/sleep/rm を提供
 #   - curl-minimal(UBI 標準)で curl を提供。確実性のため明示 install
 # ============================================================================
 FROM registry.access.redhat.com/ubi9/ubi-minimal:latest
