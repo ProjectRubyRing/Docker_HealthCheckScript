@@ -10,9 +10,10 @@
 #     実施してから最終終了コードを返す(原因調査を容易にするため)。
 #   - `set -u` も使用しない。条件付き変数(REPORT_EFS_MOUNT_PATH 等)を
 #     途中終了させずに安全に扱うため、参照は必ず "${VAR:-}" 既定値展開で行う。
-#   - 一時ファイルを作らない。EFS へ書き込まない。本文/ディレクトリ内容は
+#   - EFS へ書き込まない。本文/ディレクトリ内容は
 #     ログへ出さない。認証情報等は一切出力しない。
-#     (例外: 連続NG回数だけは /dev/shm(メモリ上)に置く。NG の間だけ存在する)
+#     (例外: 連続NG回数だけは /dev/shm(メモリ上、不可なら /tmp)に置く。NG の間だけ存在する。
+#      書き込みは同じディレクトリに mktemp で作った一時ファイルを mv で置き換える)
 #   - 正常: exit 0 / 異常: exit 1
 #
 # 異常時の JVM 終了:
@@ -52,7 +53,14 @@ uint_or_default() {
             while [ "${_val#0}" != "$_val" ] && [ -n "${_val#0}" ]; do
                 _val=${_val#0}
             done
-            printf '%s' "$_val"
+            # 桁が大きすぎる値は [ の整数比較がエラーになり判定が飛ぶため、既定値にする。
+            # 上限を9桁にすると date +%s(10桁)や長期稼働ホストの開始tickまで既定値になり、
+            # SIGTERM の待ちが即座に打ち切られるため、符号付き64bitで扱える18桁までを受け入れる
+            if [ "${#_val}" -gt 18 ]; then
+                printf '%s' "$2"
+            else
+                printf '%s' "$_val"
+            fi
             ;;
     esac
 }
@@ -274,7 +282,12 @@ count_ng() {
     _jvm_id=$1
     for _dir in /dev/shm /tmp; do
         _file="${_dir}/${STATE_FILE_NAME}"
+        # シンボリックリンクと、通常ファイルでないもの(ディレクトリ/FIFO/ソケット等)は使わず次の置き場所へ
+        # (FIFO は read が書き込み側を待って止まり、ディレクトリは mv の移動先になってしまうため)
         if [ -L "$_file" ]; then
+            continue
+        fi
+        if [ -e "$_file" ] && [ ! -f "$_file" ]; then
             continue
         fi
         _saved_id=""
@@ -286,7 +299,7 @@ count_ng() {
         fi
         _tmp=$(mktemp "${_dir}/.${STATE_FILE_NAME}.XXXXXX" 2>/dev/null) || continue
         if { printf '%s %s\n' "$_jvm_id" "$NG_COUNT" >"$_tmp"; } 2>/dev/null && \
-           mv -f -- "$_tmp" "$_file" 2>/dev/null; then
+           mv -fT -- "$_tmp" "$_file" 2>/dev/null; then
             return 0
         fi
         rm -f -- "$_tmp" 2>/dev/null
@@ -296,8 +309,10 @@ count_ng() {
 
 reset_ng_count() {
     for _dir in /dev/shm /tmp; do
-        if [ -e "${_dir}/${STATE_FILE_NAME}" ] || [ -L "${_dir}/${STATE_FILE_NAME}" ]; then
-            rm -f -- "${_dir}/${STATE_FILE_NAME}" 2>/dev/null
+        _file="${_dir}/${STATE_FILE_NAME}"
+        # 通常ファイルとシンボリックリンクだけを消す(ディレクトリ等には rm -f を実行しない)
+        if [ -f "$_file" ] || [ -L "$_file" ]; then
+            rm -f -- "$_file" 2>/dev/null
         fi
     done
 }
