@@ -1,0 +1,2 @@
+# シェルスクリプトは Windows でも LF にする(CRLF だとコンテナ上で起動できない)
+*.sh text eol=lf

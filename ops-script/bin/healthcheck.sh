@@ -8,12 +8,10 @@
 #   - POSIX sh 互換 (#!/bin/sh)。Bash 固有構文は使用しない。
 #   - `set -e` は使用しない。最初の失敗で終了せず、適用対象の全チェックを
 #     実施してから最終終了コードを返す(原因調査を容易にするため)。
-#   - `set -u` も使用しない。条件付き変数(REPORT_EFS_MOUNT_PATH 等)を
-#     途中終了させずに安全に扱うため、参照は必ず "${VAR:-}" 既定値展開で行う。
-#   - EFS へ書き込まない。本文/ディレクトリ内容は
-#     ログへ出さない。認証情報等は一切出力しない。
-#     (例外: 連続NG回数だけは /dev/shm(メモリ上、不可なら /tmp)に置く。NG の間だけ存在する。
-#      書き込みは同じディレクトリに mktemp で作った一時ファイルを mv で置き換える)
+#   - `set -u` も使用しない。未設定のことがある変数(REPORT_EFS_MOUNT_PATH 等)は、
+#     必ず "${VAR:-}" の形で参照する。
+#   - EFS へ書き込まない。HTTP の本文、ディレクトリの内容、認証情報はログに出さない。
+#   - ファイルに書くのは連続NG回数だけ。/dev/shm(使えなければ /tmp)に置き、NG の間だけ存在する。
 #   - 正常: exit 0 / 異常: exit 1
 #
 # 異常時の JVM 終了:
@@ -30,11 +28,8 @@
 #                           1 = 最初の NG で落とす / 0 = 落とさない
 #   JVM_KILL_GRACE_SECONDS  JVM の起動からこの秒数は落とさず、回数にも数えない。
 #                           既定 240 (front/back の startPeriod の長いほう)
-#   JVM_KILL_DEADLINE       SIGTERM を送ってからこの秒数で待ちを打ち切り、
-#                           SIGKILL を送る。既定 8
-#                           (チェック本体の実行時間はこの秒数に含めない。
-#                            チェックに時間がかかった回でも SIGTERM の猶予を
-#                            確保するため。旧版はスクリプト開始起点だった)
+#   JVM_KILL_DEADLINE       SIGTERM を送ってから終了を待つ秒数。過ぎたら SIGKILL を送る。
+#                           既定 8 (チェックにかかった時間は含めない)
 #   JBOSS_URL               JBoss HTTP チェックの URL(front のみ実施)。
 #                           既定は http://localhost:18080/eap
 # ============================================================================
@@ -50,7 +45,7 @@ EFS_READ_TIMEOUT=2              # EFS 1か所あたりの読み取りタイム�
 JBOSS_MAIN_CLASS="org.jboss.as.standalone"  # standalone.sh が java に渡す起動モジュール名
 STATE_FILE_NAME="healthcheck-jvm-ng"        # 連続NG回数の置き場所(/dev/shm、不可なら /tmp)
 
-# 環境変数の値が0以上の整数なら先頭0を除いた10進整数、そうでなければ既定値を返す
+# $1 が0以上の整数なら先頭の0を除いて返し、そうでなければ既定値の $2 を返す
 uint_or_default() {
     case "$1" in
         ''|*[!0123456789]*) printf '%s' "$2" ;;
@@ -59,9 +54,7 @@ uint_or_default() {
             while [ "${_val#0}" != "$_val" ] && [ -n "${_val#0}" ]; do
                 _val=${_val#0}
             done
-            # 桁が大きすぎる値は [ の整数比較がエラーになり判定が飛ぶため、既定値にする。
-            # 上限を9桁にすると date +%s(10桁)や長期稼働ホストの開始tickまで既定値になり、
-            # SIGTERM の待ちが即座に打ち切られるため、符号付き64bitで扱える18桁までを受け入れる
+            # 19桁以上の値は [ で比較できずエラーになることがあるため、既定値にする
             if [ "${#_val}" -gt 18 ]; then
                 printf '%s' "$2"
             else
@@ -122,10 +115,8 @@ check_dir_read() {
         log ERROR "$_dir_check" NG "mount path variable is empty"
         return 1
     fi
-    # UBI 9 の /bin/sh(bash) では timeout -s KILL がタイムアウト時に自身へ SIGKILL を送るため、
-    # 直接実行すると親シェルが stderr に "Killed" メッセージを出力してしまう。
-    # サブシェルで通常 exit として受け止めて抑制し、かつ I/O 判定を子プロセス側へ分離して
-    # NFS/EFS ハング時にも timeout が確実に返れるようにする。
+    # 時間切れのとき timeout は自分自身も SIGKILL で終了し、シェルが "Killed" と表示してしまう。
+    # ( ) の中で受けて通常の終了コードに変え(exit $? が必要)、表示は /dev/null に捨てる。
     ( timeout -s KILL "$EFS_READ_TIMEOUT" sh -c '
         (
             [ -e "$1" ] || exit 11
@@ -183,7 +174,7 @@ check_jboss_http() {
         return 1
     fi
 
-    # 3) 000 はここで数値評価上 200 未満となり NG。200-399 のみ OK。
+    # 3) 200-399 のみ OK。000(HTTP 応答なし)は 200 未満なので NG。
     if [ "$_http_code" -ge 200 ] && [ "$_http_code" -le 399 ]; then
         log INFO jboss-http OK "http_code=${_http_code}"
         return 0
@@ -229,12 +220,13 @@ check_required_env() {
 # ---- JBoss EAP の JVM 終了 ---------------------------------------------------
 # JVM 終了に関するログ。ヘルスチェックの出力は awslogs に流れないため、PID 1 の
 # 標準出力にも書き、落とした理由を CloudWatch Logs に残す(書けなくても続行)。
-# 標準エラー出力は使えない。standalone.sh が `wait ... 2>/dev/null` で JVM を待つ間、
-# PID 1 の fd 2 は /dev/null を指しているため。
+# PID 1 の標準エラー出力は使えない。standalone.sh が `wait ... 2>/dev/null` で JVM を
+# 待つ間は /dev/null に向いているため。
+# 必ず追記(>>)で開く。PID 1 の標準出力が通常ファイルのとき、> だと既存のログを消してしまう。
 log_kill() {
     _line=$(log "$1" jvm-kill "$2" "$3" 2>&1)
     printf '%s\n' "$_line" >&2
-    ( timeout -s KILL 1 sh -c 'printf "%s\n" "$1" >/proc/1/fd/1' sh "$_line"; exit $? ) 2>/dev/null
+    ( timeout -s KILL 1 sh -c 'printf "%s\n" "$1" >>/proc/1/fd/1' sh "$_line"; exit $? ) 2>/dev/null
 }
 
 # 指定 PID が自コンテナの JBoss EAP サーバーの JVM かを判定する。
@@ -252,9 +244,8 @@ is_jboss_jvm() {
         *) return 1 ;;
     esac
     # pidMode=task ではほかのコンテナの JVM も見えるため、マウント名前空間が違えば除く。
-    # CAP_SYS_PTRACE がない root 等では同一コンテナ内の別 UID プロセスの /proc/<pid>/ns/mnt を
-    # 読めないため、読めない場合は ptrace 権限不要な /proc/<pid>/mountinfo の先頭行
-    # (ルートマウントの mount ID 等)で同一マウント名前空間かを判定する。
+    # 実行ユーザーが違う JVM の ns/mnt は読めないことがある。その場合は、誰でも読める
+    # mountinfo の先頭行(コンテナごとに異なる)が同じかどうかで判定する。
     _own_ns=$(readlink /proc/self/ns/mnt 2>/dev/null)
     _jvm_ns=$(readlink "/proc/$1/ns/mnt" 2>/dev/null)
     if [ -n "$_own_ns" ]; then
@@ -305,8 +296,8 @@ start_ticks() {
 }
 
 # 連続NG回数を1つ進めて NG_COUNT に入れる。JVM が入れ替わっていたら1から数え直す。
-# 読み取りは全保存先を確認して対象 JVM の最大回数を採用し、書き込みは最初に書けた場所を使う。
-# (保存先が途中で切り替わった際に、古い側の値でカウントが頭打ち・リセットされるのを防ぐため)
+# 読み取りは /dev/shm と /tmp の両方を見て大きいほうを使い、書き込みは先に書けたほうを使う。
+# (途中で保存先が変わっても、回数が戻ったり止まったりしないようにするため)
 count_ng() {
     _jvm_id=$1
     _max_count=0
@@ -352,7 +343,7 @@ count_ng() {
     if [ -z "$_written_dir" ]; then
         return 1
     fi
-    # 別の保存先に残った古い通常ファイルは掃除しておく(消せなくても読み取り側で最大値を採る)
+    # もう一方に残った古いファイルは消しておく(消せなくても、大きいほうを使うので問題ない)
     for _dir in /dev/shm /tmp; do
         [ "$_dir" = "$_written_dir" ] && continue
         _file="${_dir}/${STATE_FILE_NAME}"
@@ -373,8 +364,8 @@ reset_ng_count() {
     done
 }
 
-# 単調増加時刻を 1/100 秒(センチ秒)単位の整数で返す。
-# /proc/uptime が読めない場合は date +%s * 100 にフォールバックする。
+# OS 起動からの経過時間を 1/100 秒単位の整数で返す(時刻合わせの影響を受けない)。
+# /proc/uptime を読めない場合は、現在時刻(date +%s)で代用する。
 monotonic_cs() {
     _up=""
     if { read -r _up _up_rest </proc/uptime; } 2>/dev/null; then
@@ -411,7 +402,7 @@ monotonic_cs() {
     return 1
 }
 
-# 指定 PID が同じ開始時刻の自コンテナ JBoss EAP JVM かを確認する(PID 再利用対策)
+# PID($1)が、開始時刻($2)も同じ元の JVM のままかを確認する(PID が再利用された別プロセスを除くため)
 is_same_jboss_jvm() {
     is_jboss_jvm "$1" || return 1
     _cur_ticks=$(start_ticks "$1") || return 1
@@ -505,8 +496,19 @@ terminate_jboss_jvm() {
         return
     fi
     log_kill ERROR NG "sending SIGTERM to JBoss EAP JVM pid=${_pid} cause=${KILL_REASON}"
-    # 待ちの起点は SIGTERM の送信時刻。スクリプト開始起点だと、チェック本体に
-    # 時間がかかった回では猶予がほぼゼロになり、即 SIGKILL になってしまう。
+    # SIGTERM の送信から先は子プロセスで行う。チェックに時間がかかった回は、途中で ECS の
+    # healthCheck timeout(10秒)により本体が打ち切られ、SIGKILL を送れなくなるため。
+    stop_jboss_jvm &
+    wait $!
+}
+
+# terminate_jboss_jvm が選んだ JVM($_pid:$_ticks)に SIGTERM を送り、残っていれば SIGKILL を送る。
+stop_jboss_jvm() {
+    # 本体が打ち切られた後にログを書くと、SIGPIPE で終了して SIGKILL を送れないことがあるため、
+    # SIGPIPE を無視する。
+    trap '' PIPE
+    # 待ち時間は SIGTERM を送った時点から数える。スクリプトの開始から数えると、チェックに
+    # 時間がかかった回はほとんど待たずに SIGKILL を送ることになるため。
     if kill -TERM "$_pid" 2>/dev/null; then
         if wait_jvm_exit "$_pid" "$_ticks" "$KILL_DEADLINE"; then
             # 通常は JVM の終了と同時にコンテナが止まり、ここより先は実行されない
@@ -579,5 +581,8 @@ printf 'HEALTHCHECK NG\n'
 # ---- 異常時の JVM 終了(EFS / JBoss HTTP 疎通の NG のみ) -----------------------
 if [ -n "$KILL_REASON" ]; then
     terminate_jboss_jvm
+else
+    # 環境変数の不足だけの NG。EFS と HTTP は正常なので、連続NG回数を消す
+    reset_ng_count
 fi
 exit 1
