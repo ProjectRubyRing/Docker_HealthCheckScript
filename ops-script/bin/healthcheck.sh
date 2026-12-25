@@ -35,27 +35,15 @@
 #                           (チェック本体の実行時間はこの秒数に含めない。
 #                            チェックに時間がかかった回でも SIGTERM の猶予を
 #                            確保するため。旧版はスクリプト開始起点だった)
-#   JBOSS_URL               JBoss HTTP チェックの URL。既定は自コンテナの EAP
-#                           (front: http://localhost:8080/eap、
-#                            back: http://localhost:18080/eap)
+#   JBOSS_URL               JBoss HTTP チェックの URL(front のみ実施)。
+#                           既定は http://localhost:18080/eap
 # ============================================================================
 
 # ---- 定数 ------------------------------------------------------------------
 SPECIAL_SERVICES="intraweb interapi sfapi"  # 帳票EFSチェックを要する特殊サービス名(ハイフン有無は無視して比較)
 FRONT_COMPONENT="front"         # フロントを表すコンポーネント名(完全一致)
-BACK_COMPONENT="back"           # バックを表すコンポーネント名(完全一致)
-# JBoss HTTP チェックの向き先は「自コンテナの EAP」。タスク内ではネットワーク
-# 名前空間を共有するため localhost のポートで front/back が分かれる
-# (front=8080、back=18080 はポートオフセット側)。他コンテナの EAP を見ても、
-# 終了処理は自コンテナの JVM しか落とせない(PID 名前空間が別)ため意味がない。
-# 環境変数 JBOSS_URL が指定されていればそちらを優先する。
-if [ -n "${JBOSS_URL:-}" ]; then
-    :
-elif [ "${COMPORMENT_NAME:-}" = "$BACK_COMPONENT" ]; then
-    JBOSS_URL="http://localhost:18080/eap"
-else
-    JBOSS_URL="http://localhost:8080/eap"
-fi
+# 環境変数 JBOSS_URL が指定されていればそちらを優先する
+JBOSS_URL="${JBOSS_URL:-http://localhost:18080/eap}"
 CURL_CONNECT_TIMEOUT=3          # 接続確立タイムアウト(秒)
 CURL_MAX_TIME=5                 # リクエスト全体タイムアウト(秒)
 EFS_READ_TIMEOUT=2              # EFS 1か所あたりの読み取りタイムアウト(秒)
@@ -471,15 +459,14 @@ else
     log INFO report-efs SKIP "not one of (${SPECIAL_SERVICES})/${FRONT_COMPONENT}"
 fi
 
-# 4) JBoss EAP HTTP 疎通(自コンテナの JVM が対象。front / back ともに実施)
-if [ "${COMPORMENT_NAME:-}" = "$FRONT_COMPONENT" ] || \
-   [ "${COMPORMENT_NAME:-}" = "$BACK_COMPONENT" ]; then
+# 4) JBoss EAP HTTP 疎通(COMPORMENT_NAME=front のみ)
+if [ "${COMPORMENT_NAME:-}" = "$FRONT_COMPONENT" ]; then
     if ! check_jboss_http "$JBOSS_URL"; then
         OVERALL=1
         add_kill_reason jboss-http
     fi
 else
-    log INFO jboss-http SKIP "component is not ${FRONT_COMPONENT}/${BACK_COMPONENT}"
+    log INFO jboss-http SKIP "component is not ${FRONT_COMPONENT}"
 fi
 
 # ---- 総合結果 --------------------------------------------------------------
