@@ -30,14 +30,32 @@
 #                           1 = 最初の NG で落とす / 0 = 落とさない
 #   JVM_KILL_GRACE_SECONDS  JVM の起動からこの秒数は落とさず、回数にも数えない。
 #                           既定 240 (front/back の startPeriod の長いほう)
-#   JVM_KILL_DEADLINE       スクリプト開始からこの秒数で SIGTERM の待ちを打ち切り、
-#                           SIGKILL を送る。既定 8 (ECS の timeout=10 より短くする)
+#   JVM_KILL_DEADLINE       SIGTERM を送ってからこの秒数で待ちを打ち切り、
+#                           SIGKILL を送る。既定 8
+#                           (チェック本体の実行時間はこの秒数に含めない。
+#                            チェックに時間がかかった回でも SIGTERM の猶予を
+#                            確保するため。旧版はスクリプト開始起点だった)
+#   JBOSS_URL               JBoss HTTP チェックの URL。既定は自コンテナの EAP
+#                           (front: http://localhost:8080/eap、
+#                            back: http://localhost:18080/eap)
 # ============================================================================
 
 # ---- 定数 ------------------------------------------------------------------
 SPECIAL_SERVICES="intraweb interapi sfapi"  # 帳票EFSチェックを要する特殊サービス名(ハイフン有無は無視して比較)
 FRONT_COMPONENT="front"         # フロントを表すコンポーネント名(完全一致)
-JBOSS_URL="http://localhost:18080/eap"
+BACK_COMPONENT="back"           # バックを表すコンポーネント名(完全一致)
+# JBoss HTTP チェックの向き先は「自コンテナの EAP」。タスク内ではネットワーク
+# 名前空間を共有するため localhost のポートで front/back が分かれる
+# (front=8080、back=18080 はポートオフセット側)。他コンテナの EAP を見ても、
+# 終了処理は自コンテナの JVM しか落とせない(PID 名前空間が別)ため意味がない。
+# 環境変数 JBOSS_URL が指定されていればそちらを優先する。
+if [ -n "${JBOSS_URL:-}" ]; then
+    :
+elif [ "${COMPORMENT_NAME:-}" = "$BACK_COMPONENT" ]; then
+    JBOSS_URL="http://localhost:18080/eap"
+else
+    JBOSS_URL="http://localhost:8080/eap"
+fi
 CURL_CONNECT_TIMEOUT=3          # 接続確立タイムアウト(秒)
 CURL_MAX_TIME=5                 # リクエスト全体タイムアウト(秒)
 EFS_READ_TIMEOUT=2              # EFS 1か所あたりの読み取りタイムアウト(秒)
@@ -268,7 +286,10 @@ start_ticks() {
         *') '*) ;;
         *) return 1 ;;
     esac
+    # 単語分割だけが目的のため、パス名展開(glob)は無効化しておく
+    set -f
     set -- ${_stat##*) }
+    set +f
     [ "$#" -ge 20 ] || return 1
     shift 19
     case "$1" in
@@ -278,24 +299,39 @@ start_ticks() {
 }
 
 # 連続NG回数を1つ進めて NG_COUNT に入れる。JVM が入れ替わっていたら1から数え直す。
+# 読み取りは「最初に読めた場所」、書き込みは「最初に書けた場所」を使う。
+# (保存先が途中で切り替わっても、残っている側の値を捨てて数え直さないため)
 count_ng() {
     _jvm_id=$1
+    _saved_id=""
+    _saved_count=0
     for _dir in /dev/shm /tmp; do
         _file="${_dir}/${STATE_FILE_NAME}"
-        # シンボリックリンクと、通常ファイルでないもの(ディレクトリ/FIFO/ソケット等)は使わず次の置き場所へ
-        # (FIFO は read が書き込み側を待って止まり、ディレクトリは mv の移動先になってしまうため)
+        # シンボリックリンクと、通常ファイルでないもの(ディレクトリ/FIFO/ソケット等)は使わない
+        # (FIFO は read が書き込み側を待って止まってしまうため)
         if [ -L "$_file" ]; then
             continue
         fi
         if [ -e "$_file" ] && [ ! -f "$_file" ]; then
             continue
         fi
+        if { read -r _saved_id _saved_count <"$_file"; } 2>/dev/null; then
+            break
+        fi
         _saved_id=""
         _saved_count=0
-        { read -r _saved_id _saved_count <"$_file"; } 2>/dev/null
-        NG_COUNT=1
-        if [ "$_saved_id" = "$_jvm_id" ]; then
-            NG_COUNT=$(( $(uint_or_default "$_saved_count" 0) + 1 ))
+    done
+    NG_COUNT=1
+    if [ "$_saved_id" = "$_jvm_id" ]; then
+        NG_COUNT=$(( $(uint_or_default "$_saved_count" 0) + 1 ))
+    fi
+    for _dir in /dev/shm /tmp; do
+        _file="${_dir}/${STATE_FILE_NAME}"
+        if [ -L "$_file" ]; then
+            continue
+        fi
+        if [ -e "$_file" ] && [ ! -f "$_file" ]; then
+            continue
         fi
         _tmp=$(mktemp "${_dir}/.${STATE_FILE_NAME}.XXXXXX" 2>/dev/null) || continue
         if { printf '%s %s\n' "$_jvm_id" "$NG_COUNT" >"$_tmp"; } 2>/dev/null && \
@@ -391,12 +427,17 @@ terminate_jboss_jvm() {
     fi
     log_kill ERROR NG "sending SIGTERM to JBoss EAP JVM pid=${_pid} cause=${KILL_REASON}"
     kill -TERM "$_pid" 2>/dev/null
-    if ! wait_jvm_exit "$_pid" "$_ticks" "$KILL_DEADLINE"; then
+    # 待ちの起点は SIGTERM の送信時刻。スクリプト開始起点だと、チェック本体に
+    # 時間がかかった回では猶予がほぼゼロになり、即 SIGKILL になってしまう。
+    _term_at=$(uint_or_default "$(date +%s 2>/dev/null)" "$STARTED_AT")
+    _term_deadline=$(( _term_at - STARTED_AT + KILL_DEADLINE ))
+    if ! wait_jvm_exit "$_pid" "$_ticks" "$_term_deadline"; then
         # バックエンドや EFS の応答待ちで正常停止が終わらない場合はここで強制終了する
         if is_same_jboss_jvm "$_pid" "$_ticks"; then
             log_kill ERROR NG "JVM still running; sending SIGKILL pid=${_pid}"
             kill -KILL "$_pid" 2>/dev/null
-            if ! wait_jvm_exit "$_pid" "$_ticks" $(( $(date +%s) - STARTED_AT + 1 )); then
+            _now=$(uint_or_default "$(date +%s 2>/dev/null)" "$STARTED_AT")
+            if ! wait_jvm_exit "$_pid" "$_ticks" $(( _now - STARTED_AT + 1 )); then
                 log_kill ERROR NG "JVM pid=${_pid} could not be killed (no permission, or the JVM itself is PID 1)"
                 return
             fi
@@ -430,14 +471,15 @@ else
     log INFO report-efs SKIP "not one of (${SPECIAL_SERVICES})/${FRONT_COMPONENT}"
 fi
 
-# 4) JBoss EAP HTTP 疎通(COMPORMENT_NAME=front のみ)
-if [ "${COMPORMENT_NAME:-}" = "$FRONT_COMPONENT" ]; then
+# 4) JBoss EAP HTTP 疎通(自コンテナの JVM が対象。front / back ともに実施)
+if [ "${COMPORMENT_NAME:-}" = "$FRONT_COMPONENT" ] || \
+   [ "${COMPORMENT_NAME:-}" = "$BACK_COMPONENT" ]; then
     if ! check_jboss_http "$JBOSS_URL"; then
         OVERALL=1
         add_kill_reason jboss-http
     fi
 else
-    log INFO jboss-http SKIP "component is not ${FRONT_COMPONENT}"
+    log INFO jboss-http SKIP "component is not ${FRONT_COMPONENT}/${BACK_COMPONENT}"
 fi
 
 # ---- 総合結果 --------------------------------------------------------------
