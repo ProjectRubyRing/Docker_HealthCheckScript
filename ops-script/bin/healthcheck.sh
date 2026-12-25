@@ -10,9 +10,10 @@
 #     実施してから最終終了コードを返す(原因調査を容易にするため)。
 #   - `set -u` も使用しない。条件付き変数(REPORT_EFS_MOUNT_PATH 等)を
 #     途中終了させずに安全に扱うため、参照は必ず "${VAR:-}" 既定値展開で行う。
-#   - 一時ファイルを作らない。EFS へ書き込まない。本文/ディレクトリ内容は
+#   - EFS へ書き込まない。本文/ディレクトリ内容は
 #     ログへ出さない。認証情報等は一切出力しない。
-#     (例外: 連続NG回数だけは /dev/shm(メモリ上)に置く。NG の間だけ存在する)
+#     (例外: 連続NG回数だけは /dev/shm(メモリ上、不可なら /tmp)に置く。NG の間だけ存在する。
+#      書き込みは同じディレクトリに mktemp で作った一時ファイルを mv で置き換える)
 #   - 正常: exit 0 / 異常: exit 1
 #
 # 異常時の JVM 終了:
@@ -43,17 +44,30 @@ EFS_READ_TIMEOUT=2              # EFS 1か所あたりの読み取りタイム�
 JBOSS_MAIN_CLASS="org.jboss.as.standalone"  # standalone.sh が java に渡す起動モジュール名
 STATE_FILE_NAME="healthcheck-jvm-ng"        # 連続NG回数の置き場所(/dev/shm、不可なら /tmp)
 
-# 環境変数の値が0以上の整数ならその値、そうでなければ既定値を返す
+# 環境変数の値が0以上の整数なら先頭0を除いた10進整数、そうでなければ既定値を返す
 uint_or_default() {
     case "$1" in
         ''|*[!0-9]*) printf '%s' "$2" ;;
-        *)           printf '%s' "$1" ;;
+        *)
+            _val=$1
+            while [ "${_val#0}" != "$_val" ] && [ -n "${_val#0}" ]; do
+                _val=${_val#0}
+            done
+            # 桁が大きすぎる値は [ の整数比較がエラーになり判定が飛ぶため、既定値にする。
+            # 上限を9桁にすると date +%s(10桁)や長期稼働ホストの開始tickまで既定値になり、
+            # SIGTERM の待ちが即座に打ち切られるため、符号付き64bitで扱える18桁までを受け入れる
+            if [ "${#_val}" -gt 18 ]; then
+                printf '%s' "$2"
+            else
+                printf '%s' "$_val"
+            fi
+            ;;
     esac
 }
 KILL_THRESHOLD=$(uint_or_default "${JVM_KILL_THRESHOLD:-}" 3)
 KILL_GRACE=$(uint_or_default "${JVM_KILL_GRACE_SECONDS:-}" 240)
 KILL_DEADLINE=$(uint_or_default "${JVM_KILL_DEADLINE:-}" 8)
-STARTED_AT=$(date +%s)
+STARTED_AT=$(uint_or_default "$(date +%s 2>/dev/null)" 0)
 
 # ---- 特殊サービス判定 ------------------------------------------------------
 # SERVICE_NAME からハイフンを除去し、SPECIAL_SERVICES のいずれかと一致するか判定。
@@ -109,7 +123,7 @@ check_dir_read() {
         [ -r "$1" ] || exit 13
         # 実際のディレクトリエントリ読み取り。パーミッション属性だけでなく
         # 実 I/O を検証する。出力は破棄しファイル名等はログに残さない。
-        ls -a -- "$1" >/dev/null 2>&1 || exit 14
+        ls -f -- "$1" >/dev/null 2>&1 || exit 14
     ' sh "$_path" 2>/dev/null
     _dir_rc=$?
     case "$_dir_rc" in
@@ -119,7 +133,7 @@ check_dir_read() {
         12) log ERROR "$_check" NG "path is not a directory" ;;
         13) log ERROR "$_check" NG "path is not readable (permission attribute)" ;;
         14) log ERROR "$_check" NG "directory read failed (permission/IO/mount error)" ;;
-        137) log ERROR "$_check" NG "directory read timed out after ${EFS_READ_TIMEOUT}s (mount not responding)" ;;
+        124|137) log ERROR "$_check" NG "directory read timed out after ${EFS_READ_TIMEOUT}s (mount not responding)" ;;
         *)  log ERROR "$_check" NG "directory read could not be executed rc=${_dir_rc}" ;;
     esac
     return 1
@@ -133,6 +147,7 @@ check_jboss_http() {
 
     # -s: 進捗非表示 / -o /dev/null: 本文破棄 / -w: HTTPコードのみ取得
     _http_code=$(curl -s -o /dev/null -w '%{http_code}' \
+        --noproxy '*' \
         --connect-timeout "$CURL_CONNECT_TIMEOUT" \
         --max-time "$CURL_MAX_TIME" \
         "$_url" 2>/dev/null)
@@ -205,8 +220,8 @@ check_required_env() {
 # 標準エラー出力は使えない。standalone.sh が `wait ... 2>/dev/null` で JVM を待つ間、
 # PID 1 の fd 2 は /dev/null を指しているため。
 log_kill() {
-    log "$1" jvm-kill "$2" "$3"
     _line=$(log "$1" jvm-kill "$2" "$3" 2>&1)
+    printf '%s\n' "$_line" >&2
     timeout -s KILL 1 sh -c 'printf "%s\n" "$1" >/proc/1/fd/1' sh "$_line" 2>/dev/null
 }
 
@@ -225,9 +240,10 @@ is_jboss_jvm() {
         *) return 1 ;;
     esac
     # pidMode=task ではほかのコンテナの JVM も見えるため、マウント名前空間が違えば除く
+    # 自プロセスの名前空間が読める場合、対象が読めない(別UID等)場合も別コンテナとみなす
     _own_ns=$(readlink /proc/self/ns/mnt 2>/dev/null)
     _jvm_ns=$(readlink "/proc/$1/ns/mnt" 2>/dev/null)
-    if [ -n "$_own_ns" ] && [ -n "$_jvm_ns" ] && [ "$_own_ns" != "$_jvm_ns" ]; then
+    if [ -n "$_own_ns" ] && [ "$_own_ns" != "$_jvm_ns" ]; then
         return 1
     fi
     return 0
@@ -248,9 +264,16 @@ find_jboss_jvm() {
 # 2番目の項目(コマンド名)は空白や括弧を含み得るので、最後の ")" より後ろを数える。
 start_ticks() {
     { read -r _stat <"/proc/$1/stat"; } 2>/dev/null || return 1
+    case "$_stat" in
+        *') '*) ;;
+        *) return 1 ;;
+    esac
     set -- ${_stat##*) }
     [ "$#" -ge 20 ] || return 1
     shift 19
+    case "$1" in
+        ''|*[!0-9]*) return 1 ;;
+    esac
     printf '%s' "$1"
 }
 
@@ -259,6 +282,14 @@ count_ng() {
     _jvm_id=$1
     for _dir in /dev/shm /tmp; do
         _file="${_dir}/${STATE_FILE_NAME}"
+        # シンボリックリンクと、通常ファイルでないもの(ディレクトリ/FIFO/ソケット等)は使わず次の置き場所へ
+        # (FIFO は read が書き込み側を待って止まり、ディレクトリは mv の移動先になってしまうため)
+        if [ -L "$_file" ]; then
+            continue
+        fi
+        if [ -e "$_file" ] && [ ! -f "$_file" ]; then
+            continue
+        fi
         _saved_id=""
         _saved_count=0
         { read -r _saved_id _saved_count <"$_file"; } 2>/dev/null
@@ -266,26 +297,41 @@ count_ng() {
         if [ "$_saved_id" = "$_jvm_id" ]; then
             NG_COUNT=$(( $(uint_or_default "$_saved_count" 0) + 1 ))
         fi
-        if { printf '%s %s\n' "$_jvm_id" "$NG_COUNT" >"$_file"; } 2>/dev/null; then
+        _tmp=$(mktemp "${_dir}/.${STATE_FILE_NAME}.XXXXXX" 2>/dev/null) || continue
+        if { printf '%s %s\n' "$_jvm_id" "$NG_COUNT" >"$_tmp"; } 2>/dev/null && \
+           mv -fT -- "$_tmp" "$_file" 2>/dev/null; then
             return 0
         fi
+        rm -f -- "$_tmp" 2>/dev/null
     done
     return 1
 }
 
 reset_ng_count() {
     for _dir in /dev/shm /tmp; do
-        if [ -e "${_dir}/${STATE_FILE_NAME}" ]; then
-            rm -f -- "${_dir}/${STATE_FILE_NAME}" 2>/dev/null
+        _file="${_dir}/${STATE_FILE_NAME}"
+        # 通常ファイルとシンボリックリンクだけを消す(ディレクトリ等には rm -f を実行しない)
+        if [ -f "$_file" ] || [ -L "$_file" ]; then
+            rm -f -- "$_file" 2>/dev/null
         fi
     done
 }
 
-# JVM が消えるか、スクリプト開始から $1 秒たつまで待つ。消えたら 0 を返す。
+# 指定 PID が同じ開始時刻の自コンテナ JBoss EAP JVM かを確認する(PID 再利用対策)
+is_same_jboss_jvm() {
+    is_jboss_jvm "$1" || return 1
+    _cur_ticks=$(start_ticks "$1") || return 1
+    [ "$_cur_ticks" = "$2" ]
+}
+
+# 対象 JVM($1:$2) が消えるか、スクリプト開始から $3 秒たつまで待つ。消えたら 0 を返す。
 wait_jvm_exit() {
+    _wait_pid=$1
+    _wait_ticks=$2
+    _wait_deadline=$3
     while :; do
-        _pid=$(find_jboss_jvm) || return 0
-        [ $(( $(date +%s) - STARTED_AT )) -lt "$1" ] || return 1
+        is_same_jboss_jvm "$_wait_pid" "$_wait_ticks" || return 0
+        [ $(( $(date +%s) - STARTED_AT )) -lt "$_wait_deadline" ] || return 1
         sleep 0.2
     done
 }
@@ -302,8 +348,24 @@ terminate_jboss_jvm() {
         return
     fi
     _ticks=$(start_ticks "$_pid")
+    if [ -z "$_ticks" ]; then
+        log WARN jvm-kill SKIP "cannot read start time for pid=${_pid}"
+        return
+    fi
+    _uptime=""
     { read -r _uptime _rest </proc/uptime; } 2>/dev/null
-    _age=$(( ${_uptime%%.*} - ${_ticks:-0} / 100 ))
+    _uptime_sec=$(uint_or_default "${_uptime%%.*}" "")
+    if [ -z "$_uptime_sec" ]; then
+        log WARN jvm-kill SKIP "cannot read /proc/uptime"
+        return
+    fi
+    _clk_tck=$(uint_or_default "$(getconf CLK_TCK 2>/dev/null)" 100)
+    [ "$_clk_tck" -gt 0 ] || _clk_tck=100
+    _ticks_dec=$(uint_or_default "$_ticks" 0)
+    _age=$(( _uptime_sec - _ticks_dec / _clk_tck ))
+    if [ "$_age" -lt 0 ]; then
+        _age=0
+    fi
 
     # 起動中(または back の起動待ち)の JVM は落とさず、ECS の startPeriod/retries に任せる
     if [ "$_age" -lt "$KILL_GRACE" ]; then
@@ -323,15 +385,21 @@ terminate_jboss_jvm() {
         fi
     fi
 
+    if ! is_same_jboss_jvm "$_pid" "$_ticks"; then
+        log INFO jvm-kill SKIP "pid=${_pid} already exited before SIGTERM"
+        return
+    fi
     log_kill ERROR NG "sending SIGTERM to JBoss EAP JVM pid=${_pid} cause=${KILL_REASON}"
     kill -TERM "$_pid" 2>/dev/null
-    if ! wait_jvm_exit "$KILL_DEADLINE"; then
+    if ! wait_jvm_exit "$_pid" "$_ticks" "$KILL_DEADLINE"; then
         # バックエンドや EFS の応答待ちで正常停止が終わらない場合はここで強制終了する
-        log_kill ERROR NG "JVM still running; sending SIGKILL pid=${_pid}"
-        kill -KILL "$_pid" 2>/dev/null
-        if ! wait_jvm_exit $(( $(date +%s) - STARTED_AT + 1 )); then
-            log_kill ERROR NG "JVM pid=${_pid} could not be killed (no permission, or the JVM itself is PID 1)"
-            return
+        if is_same_jboss_jvm "$_pid" "$_ticks"; then
+            log_kill ERROR NG "JVM still running; sending SIGKILL pid=${_pid}"
+            kill -KILL "$_pid" 2>/dev/null
+            if ! wait_jvm_exit "$_pid" "$_ticks" $(( $(date +%s) - STARTED_AT + 1 )); then
+                log_kill ERROR NG "JVM pid=${_pid} could not be killed (no permission, or the JVM itself is PID 1)"
+                return
+            fi
         fi
     fi
     # 通常は JVM の終了と同時にコンテナが止まり、ここより先は実行されない
