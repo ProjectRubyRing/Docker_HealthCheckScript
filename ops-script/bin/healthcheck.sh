@@ -234,7 +234,7 @@ check_required_env() {
 log_kill() {
     _line=$(log "$1" jvm-kill "$2" "$3" 2>&1)
     printf '%s\n' "$_line" >&2
-    ( timeout -s KILL 1 sh -c 'printf "%s\n" "$1" >/proc/1/fd/1' sh "$_line"; exit $? ) 2>/dev/null
+    ( timeout -s KILL 1 sh -c 'printf "%s\n" "$1" >>/proc/1/fd/1' sh "$_line"; exit $? ) 2>/dev/null
 }
 
 # 指定 PID が自コンテナの JBoss EAP サーバーの JVM かを判定する。
